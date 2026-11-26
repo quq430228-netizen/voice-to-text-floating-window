@@ -42,7 +42,10 @@ from asr_engine import SenseVoiceEngine
 from audio_recorder import (
     AudioRecorder,
     FileAudioRecorder,
+    ensure_windows_mic_unmuted,
+    find_fallback_physical_device,
     list_input_devices,
+    refresh_portaudio,
     resolve_device_by_name,
 )
 from config import APP_NAME, RECORDINGS_DIR, load_config, save_config
@@ -249,6 +252,9 @@ class FloatingVoiceApp(QObject):
                         self._panel.move(clamped)
 
     def _refresh_devices(self) -> None:
+        ensure_windows_mic_unmuted()
+        if not self._recorder.is_recording and not self._file_recorder.is_recording:
+            refresh_portaudio()
         devices = list_input_devices()
         saved_name = self._cfg.get("device_name")
         if saved_name and resolve_device_by_name(saved_name) is None:
@@ -500,6 +506,13 @@ class FloatingVoiceApp(QObject):
         if not self._recorder.is_recording:
             self._meter_timer.stop()
             return
+        if self._recorder.needs_dead_device_fallback():
+            alt_idx = find_fallback_physical_device(self._recorder._active_device)
+            if alt_idx is not None:
+                try:
+                    self._recorder.start(device=alt_idx, is_fallback=True)
+                except Exception:
+                    pass
         self._panel.set_recording_state(
             True,
             elapsed_sec=self._recorder.elapsed_seconds,

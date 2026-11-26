@@ -110,11 +110,19 @@ class SenseVoiceEngine:
             raise RuntimeError("语音识别模型尚未加载完成")
         if audio.size < int(sample_rate * 0.18):
             return ""
-        peak = float(np.max(np.abs(audio)))
-        if peak < 0.004:
-            return ""
 
         samples = np.ascontiguousarray(audio, dtype=np.float32)
+        # Remove DC offset so peak/RMS reflect actual acoustic signal
+        samples = samples - float(np.mean(samples))
+        peak = float(np.max(np.abs(samples)))
+        if peak < 0.0008:
+            return ""
+
+        # Automatic gain normalization for quiet laptop/headset microphones
+        if peak < 0.35:
+            gain = min(25.0, 0.45 / peak)
+            samples = np.ascontiguousarray(np.clip(samples * gain, -1.0, 1.0), dtype=np.float32)
+
         with self._lock:
             stream = self._recognizer.create_stream()
             stream.accept_waveform(sample_rate, samples)

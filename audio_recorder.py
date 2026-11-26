@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import ctypes
+from ctypes import POINTER, Structure, byref, c_float, c_int, c_uint, c_void_p, c_wchar_p
+from ctypes.wintypes import BOOL, DWORD
 import queue
 import shutil
 import subprocess
 import sys
 import threading
 import time
+import uuid
 import wave
 from datetime import datetime
 from pathlib import Path
@@ -15,6 +19,123 @@ import numpy as np
 import sounddevice as sd
 
 from config import FFMPEG_PATH, TARGET_SAMPLE_RATE
+
+_VIRTUAL_KEYWORDS = ("uu远程", "todesk", "virtual", "立体声混音", "stereo mix", "声音映射器", "sound mapper")
+
+
+def find_fallback_physical_device(exclude_index: Optional[int]) -> Optional[int]:
+    """Find an alternative physical microphone index if the chosen wireless dongle is powered off."""
+    for name, idx in list_input_devices():
+        if idx is None or idx == exclude_index:
+            continue
+        low = name.lower()
+        if any(k in low for k in _VIRTUAL_KEYWORDS):
+            continue
+        return idx
+    return None
+
+
+class _GUID(Structure):
+    _fields_ = [
+        ("Data1", DWORD),
+        ("Data2", ctypes.c_ushort),
+        ("Data3", ctypes.c_ushort),
+        ("Data4", ctypes.c_ubyte * 8),
+    ]
+
+    def __init__(self, guid_str: str) -> None:
+        super().__init__()
+        u = uuid.UUID(guid_str)
+        self.Data1 = u.time_low
+        self.Data2 = u.time_mid
+        self.Data3 = u.time_hi_version
+        for i, b in enumerate(u.bytes[8:]):
+            self.Data4[i] = b
+
+
+_CLSID_MMDeviceEnumerator = _GUID("{BCDE0395-E52F-467C-8E3D-C4579291692E}")
+_IID_IMMDeviceEnumerator = _GUID("{A95664D2-9614-4F35-A746-DE8DB63617E6}")
+_IID_IAudioEndpointVolume = _GUID("{5CDF2C82-841E-4546-9722-0CF74078229A}")
+_GUID_NULL = _GUID("{00000000-0000-0000-0000-000000000000}")
+
+
+def _com_call(obj_ptr: c_void_p, vtbl_index: int, restype, *argtypes):  # noqa: ANN001
+    vtbl = ctypes.cast(obj_ptr, POINTER(POINTER(c_void_p))).contents
+    return ctypes.WINFUNCTYPE(restype, c_void_p, *argtypes)(vtbl[vtbl_index])
+
+
+def ensure_windows_mic_unmuted(min_volume: float = 0.90) -> None:
+    """Automatically unmute Windows capture endpoints and restore volume if muted after reboot."""
+    if sys.platform != "win32":
+        return
+    try:
+        ole32 = ctypes.windll.ole32
+        ole32.CoInitialize(None)
+        enum_ptr = c_void_p()
+        hr = ole32.CoCreateInstance(
+            byref(_CLSID_MMDeviceEnumerator),
+            None,
+            23,
+            byref(_IID_IMMDeviceEnumerator),
+            byref(enum_ptr),
+        )
+        if hr != 0 or not enum_ptr.value:
+            return
+        try:
+            col_ptr = c_void_p()
+            enum_ep = _com_call(enum_ptr, 3, c_int, c_int, DWORD, POINTER(c_void_p))
+            if enum_ep(enum_ptr, 1, 1, byref(col_ptr)) != 0 or not col_ptr.value:
+                return
+            try:
+                count = c_uint()
+                _com_call(col_ptr, 3, c_int, POINTER(c_uint))(col_ptr, byref(count))
+                get_item = _com_call(col_ptr, 4, c_int, c_uint, POINTER(c_void_p))
+                for i in range(count.value):
+                    dev_ptr = c_void_p()
+                    if get_item(col_ptr, i, byref(dev_ptr)) != 0 or not dev_ptr.value:
+                        continue
+                    try:
+                        vol_ptr = c_void_p()
+                        activate = _com_call(
+                            dev_ptr, 3, c_int, POINTER(_GUID), DWORD, c_void_p, POINTER(c_void_p)
+                        )
+                        if (
+                            activate(dev_ptr, byref(_IID_IAudioEndpointVolume), 23, None, byref(vol_ptr)) != 0
+                            or not vol_ptr.value
+                        ):
+                            continue
+                        try:
+                            muted = BOOL()
+                            _com_call(vol_ptr, 15, c_int, POINTER(BOOL))(vol_ptr, byref(muted))
+                            if muted.value:
+                                _com_call(vol_ptr, 14, c_int, BOOL, POINTER(_GUID))(
+                                    vol_ptr, BOOL(0), byref(_GUID_NULL)
+                                )
+                            level = c_float()
+                            _com_call(vol_ptr, 9, c_int, POINTER(c_float))(vol_ptr, byref(level))
+                            if level.value < 0.50:
+                                _com_call(vol_ptr, 7, c_int, c_float, POINTER(_GUID))(
+                                    vol_ptr, c_float(min_volume), byref(_GUID_NULL)
+                                )
+                        finally:
+                            _com_call(vol_ptr, 2, c_uint)(vol_ptr)
+                    finally:
+                        _com_call(dev_ptr, 2, c_uint)(dev_ptr)
+            finally:
+                _com_call(col_ptr, 2, c_uint)(col_ptr)
+        finally:
+            _com_call(enum_ptr, 2, c_uint)(enum_ptr)
+    except Exception:
+        pass
+
+
+def refresh_portaudio() -> None:
+    """Re-initialize PortAudio when idle so newly connected/switched microphones after reboot are detected."""
+    try:
+        sd._terminate()
+        sd._initialize()
+    except Exception:
+        pass
 
 
 def list_input_devices() -> list[tuple[str, Optional[int]]]:
@@ -94,6 +215,9 @@ class AudioRecorder:
         self._total_samples: int = 0
         self._silence_samples: int = 0
         self._has_speech: bool = False
+        self._max_peak: float = 0.0
+        self._active_device: Optional[int] = None
+        self._tried_fallback: bool = False
 
     @property
     def is_recording(self) -> bool:
@@ -114,57 +238,79 @@ class AudioRecorder:
         chunk_16k = _resample_to_16k(mono, self._src_rate)
 
         rms = float(np.sqrt(np.mean(chunk_16k * chunk_16k) + 1e-12))
-        norm_level = min(1.0, rms * 9.0)
+        norm_level = min(1.0, (rms * 20.0) ** 0.78)
 
         with self._lock:
             self._chunks.append(chunk_16k)
             self._total_samples += chunk_16k.size
-            self._level = 0.65 * self._level + 0.35 * norm_level
-            if rms > 0.012:
+            if chunk_16k.size:
+                blk_peak = float(np.max(np.abs(chunk_16k)))
+                if blk_peak > self._max_peak:
+                    self._max_peak = blk_peak
+            self._level = 0.60 * self._level + 0.40 * norm_level
+            if rms > 0.0035:
                 self._has_speech = True
                 self._silence_samples = 0
             else:
                 self._silence_samples += chunk_16k.size
 
-    def start(self, device: Optional[int] = None) -> None:
+    def needs_dead_device_fallback(self) -> bool:
+        """Return True if >0.8s has elapsed with pure digital zero/dither (<0.0001 peak)."""
+        with self._lock:
+            if not self._recording or self._tried_fallback:
+                return False
+            if self._total_samples < int(TARGET_SAMPLE_RATE * 0.8):
+                return False
+            return self._max_peak < 0.0001
+
+    def start(self, device: Optional[int] = None, is_fallback: bool = False) -> None:
         self.stop()
+        ensure_windows_mic_unmuted()
         with self._lock:
             self._chunks = []
             self._level = 0.0
             self._total_samples = 0
             self._silence_samples = 0
             self._has_speech = False
+            self._max_peak = 0.0
+            self._tried_fallback = is_fallback
 
-        # First try native 16 kHz; if the device rejects it, fall back to its default rate.
-        rates_to_try = [TARGET_SAMPLE_RATE]
-        try:
-            dev_info = sd.query_devices(device, "input")
-            default_sr = int(round(float(dev_info.get("default_samplerate", 48000))))
-            if default_sr not in rates_to_try and default_sr >= 8000:
-                rates_to_try.append(default_sr)
-        except Exception:
-            rates_to_try.append(48000)
+        devices_to_try: list[Optional[int]] = [device]
+        if device is not None:
+            devices_to_try.append(None)
 
         last_err: Optional[Exception] = None
-        for rate in rates_to_try:
+        for dev_candidate in devices_to_try:
+            rates_to_try = [TARGET_SAMPLE_RATE]
             try:
-                self._src_rate = rate
-                blocksize = max(256, int(rate * 0.05))  # 50 ms blocks for snappy meter
-                stream = sd.InputStream(
-                    device=device,
-                    samplerate=rate,
-                    channels=1,
-                    dtype="float32",
-                    blocksize=blocksize,
-                    callback=self._callback,
-                )
-                stream.start()
-                self._stream = stream
-                self._started_at = time.monotonic()
-                self._recording = True
-                return
-            except Exception as exc:
-                last_err = exc
+                dev_info = sd.query_devices(dev_candidate, "input")
+                default_sr = int(round(float(dev_info.get("default_samplerate", 48000))))
+                if default_sr not in rates_to_try and default_sr >= 8000:
+                    rates_to_try.append(default_sr)
+            except Exception:
+                refresh_portaudio()
+                rates_to_try.append(48000)
+
+            for rate in rates_to_try:
+                try:
+                    self._src_rate = rate
+                    blocksize = max(256, int(rate * 0.05))  # 50 ms blocks for snappy meter
+                    stream = sd.InputStream(
+                        device=dev_candidate,
+                        samplerate=rate,
+                        channels=1,
+                        dtype="float32",
+                        blocksize=blocksize,
+                        callback=self._callback,
+                    )
+                    stream.start()
+                    self._stream = stream
+                    self._active_device = dev_candidate
+                    self._started_at = time.monotonic()
+                    self._recording = True
+                    return
+                except Exception as exc:
+                    last_err = exc
 
         raise RuntimeError(f"无法打开麦克风：{last_err}")
 
@@ -343,6 +489,7 @@ class FileAudioRecorder:
 
     def start(self, output_dir: Path, device: Optional[int] = None) -> Path:
         self.stop()
+        ensure_windows_mic_unmuted()
 
         rates_to_try: list[int] = []
         try:
