@@ -1,0 +1,43 @@
+# 常用专业词 / 英文缩写热词表（一行一个，或用英文逗号分隔）
+# 修改保存后，下次说话识别立即生效；以 # 开头的行会被忽略
+# 可以随时把你常说的项目名、软件名、英文术语加在下面：
+
+GitHub
+Skill
+Agent
+MCP
+Prompt
+API
+Claude
+Codex
+Antigravity
+ChatGPT
+Gemini
+DeepSeek
+Python
+Workflow
+Cursor
+Token
+Markdown
+JSON
+Bug
+Debug
+PS
+CAD
+SU
+Photoshop
+AutoCAD
+SketchUp
+Premiere
+Audition
+InDesign
+PDF
+DXF
+3D
+4G
+CPU
+GPU
+WAV
+M4A
+MP3
+Windows

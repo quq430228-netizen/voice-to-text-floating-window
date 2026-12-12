@@ -1,4 +1,7 @@
 PySide6-Essentials>=6.7.0
 sherpa-onnx>=1.10.0
+faster-whisper>=1.1.0
+nvidia-cublas-cu12>=12.4.0; sys_platform == "win32"
+zhconv>=1.4.3
 sounddevice>=0.4.6
 numpy>=1.26.0

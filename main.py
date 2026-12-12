@@ -34,11 +34,11 @@ def _install_exception_guard() -> None:
 
 import numpy as np
 from PySide6.QtCore import QObject, QPoint, QThread, QTimer, Signal
-from PySide6.QtGui import QAction
+from PySide6.QtGui import QAction, QActionGroup
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
-from asr_engine import SenseVoiceEngine
+from asr_engine import HybridOfflineASREngine
 from audio_recorder import (
     AudioRecorder,
     FileAudioRecorder,
@@ -48,7 +48,18 @@ from audio_recorder import (
     refresh_portaudio,
     resolve_device_by_name,
 )
-from config import APP_NAME, RECORDINGS_DIR, load_config, save_config
+from config import (
+    APP_NAME,
+    ASR_MODE_SENSEVOICE,
+    ASR_MODE_WHISPER_CPU,
+    ASR_MODE_WHISPER_GPU_LAZY,
+    HOTWORDS_PATH,
+    RECORDINGS_DIR,
+    VALID_ASR_MODES,
+    ensure_hotwords_file,
+    load_config,
+    save_config,
+)
 from ui_widgets import (
     ExpandedPanelWidget,
     FloatingOrbWidget,
@@ -76,7 +87,7 @@ class ModelLoaderThread(QThread):
     loaded = Signal()
     failed = Signal(str)
 
-    def __init__(self, engine: SenseVoiceEngine) -> None:
+    def __init__(self, engine: HybridOfflineASREngine) -> None:
         super().__init__()
         self._engine = engine
 
@@ -94,20 +105,25 @@ class TranscribeThread(QThread):
 
     def __init__(
         self,
-        engine: SenseVoiceEngine,
+        engine: HybridOfflineASREngine,
         audio: np.ndarray,
         is_final: bool,
         generation: int,
+        use_final_engine: bool = True,
     ) -> None:
         super().__init__()
         self._engine = engine
         self._audio = audio
         self._is_final = is_final
         self._generation = generation
+        self._use_final_engine = use_final_engine
 
     def run(self) -> None:
         try:
-            text = self._engine.transcribe(self._audio)
+            if self._use_final_engine:
+                text = self._engine.transcribe_final(self._audio)
+            else:
+                text = self._engine.transcribe_preview(self._audio)
             self.finished_text.emit(text, self._is_final, self._generation)
         except Exception as exc:
             self.failed.emit(str(exc), self._is_final, self._generation)
@@ -118,7 +134,12 @@ class FloatingVoiceApp(QObject):
         super().__init__()
         self._app = app
         self._cfg = load_config()
-        self._engine = SenseVoiceEngine()
+        saved_mode = self._cfg.get("asr_mode", ASR_MODE_WHISPER_GPU_LAZY)
+        self._asr_mode: str = (
+            saved_mode if saved_mode in VALID_ASR_MODES else ASR_MODE_WHISPER_GPU_LAZY
+        )
+        ensure_hotwords_file()
+        self._engine = HybridOfflineASREngine(mode=self._asr_mode)
         self._recorder = AudioRecorder()
         self._file_recorder = FileAudioRecorder()
         self._file_recording_enabled: bool = bool(self._cfg.get("file_recording_enabled", True))
@@ -141,6 +162,7 @@ class FloatingVoiceApp(QObject):
         self._connect_signals()
         self._setup_tray()
         self._setup_timers()
+        self._apply_asr_mode_ui(self._asr_mode)
         self._apply_file_recording_enabled(self._file_recording_enabled, save=False)
         self._refresh_devices()
         self._restore_orb_position()
@@ -154,6 +176,8 @@ class FloatingVoiceApp(QObject):
         self._orb.reset_position_requested.connect(self.reset_orb_position)
         self._orb.file_recording_enabled_toggled.connect(self._on_file_recording_enabled_toggled)
         self._orb.open_recordings_folder_requested.connect(self.open_recordings_folder)
+        self._orb.asr_mode_selected.connect(self._on_asr_mode_selected)
+        self._orb.edit_hotwords_requested.connect(self.open_hotwords_file)
         self._orb.quit_requested.connect(self.quit_app)
 
         self._panel.collapse_requested.connect(self.collapse_to_orb)
@@ -161,6 +185,8 @@ class FloatingVoiceApp(QObject):
         self._panel.toggle_file_recording_requested.connect(self.toggle_file_recording)
         self._panel.open_recordings_folder_requested.connect(self.open_recordings_folder)
         self._panel.file_recording_enabled_toggled.connect(self._on_file_recording_enabled_toggled)
+        self._panel.asr_mode_selected.connect(self._on_asr_mode_selected)
+        self._panel.edit_hotwords_requested.connect(self.open_hotwords_file)
         self._panel.copy_requested.connect(self.copy_transcript)
         self._panel.clear_requested.connect(self.clear_transcript)
         self._panel.mic_selected.connect(self._on_mic_selected)
@@ -179,6 +205,40 @@ class FloatingVoiceApp(QObject):
         act_orb = QAction("收起为悬浮图标", menu)
         act_orb.triggered.connect(self.collapse_to_orb)
         menu.addAction(act_orb)
+
+        mode_menu = menu.addMenu("识别模型")
+        mode_group = QActionGroup(mode_menu)
+        mode_group.setExclusive(True)
+
+        self._tray_act_gpu_lazy = QAction("高精度 GPU 极速 (闲置自动清显存)", mode_menu)
+        self._tray_act_gpu_lazy.setCheckable(True)
+        self._tray_act_gpu_lazy.triggered.connect(
+            lambda: self._on_asr_mode_selected(ASR_MODE_WHISPER_GPU_LAZY)
+        )
+        mode_group.addAction(self._tray_act_gpu_lazy)
+        mode_menu.addAction(self._tray_act_gpu_lazy)
+
+        self._tray_act_whisper = QAction("高精度纯 CPU (全程 0 显存)", mode_menu)
+        self._tray_act_whisper.setCheckable(True)
+        self._tray_act_whisper.triggered.connect(
+            lambda: self._on_asr_mode_selected(ASR_MODE_WHISPER_CPU)
+        )
+        mode_group.addAction(self._tray_act_whisper)
+        mode_menu.addAction(self._tray_act_whisper)
+
+        self._tray_act_sv = QAction("极速轻量模型 (SenseVoice · 0 显存)", mode_menu)
+        self._tray_act_sv.setCheckable(True)
+        self._tray_act_sv.triggered.connect(
+            lambda: self._on_asr_mode_selected(ASR_MODE_SENSEVOICE)
+        )
+        mode_group.addAction(self._tray_act_sv)
+        mode_menu.addAction(self._tray_act_sv)
+
+        act_hotwords = QAction("编辑常用热词 (hotwords.txt)", menu)
+        act_hotwords.triggered.connect(self.open_hotwords_file)
+        menu.addAction(act_hotwords)
+
+        menu.addSeparator()
 
         self._tray_rec_toggle = QAction("启用录音功能", menu)
         self._tray_rec_toggle.setCheckable(True)
@@ -400,6 +460,43 @@ class FloatingVoiceApp(QObject):
             self._cfg["file_recording_enabled"] = self._file_recording_enabled
             save_config(self._cfg)
 
+    def _apply_asr_mode_ui(self, mode: str) -> None:
+        self._orb.set_asr_mode(mode)
+        self._panel.set_asr_mode(mode)
+        self._tray_act_gpu_lazy.setChecked(mode == ASR_MODE_WHISPER_GPU_LAZY)
+        self._tray_act_whisper.setChecked(mode == ASR_MODE_WHISPER_CPU)
+        self._tray_act_sv.setChecked(mode == ASR_MODE_SENSEVOICE)
+
+    def _on_asr_mode_selected(self, mode: str) -> None:
+        if mode not in VALID_ASR_MODES:
+            return
+        if self._recorder.is_recording:
+            self.stop_recording()
+        self._asr_mode = mode
+        self._cfg["asr_mode"] = mode
+        save_config(self._cfg)
+        self._engine.set_mode(mode)
+        self._apply_asr_mode_ui(mode)
+
+        label_map = {
+            ASR_MODE_WHISPER_GPU_LAZY: "高精度 GPU 极速 (闲置自动清显存)",
+            ASR_MODE_WHISPER_CPU: "高精度纯 CPU (全程 0 显存)",
+            ASR_MODE_SENSEVOICE: "极速轻量模型 (SenseVoice)",
+        }
+        label = label_map.get(mode, mode)
+        if self._engine.is_loaded:
+            self._panel.set_model_ready(True)
+            self._panel.show_temp_notice(f"已切换：{label}")
+        else:
+            self._start_model_load()
+
+    def open_hotwords_file(self) -> None:
+        path = ensure_hotwords_file()
+        try:
+            os.startfile(str(path))
+        except Exception as exc:
+            self._panel.show_error(f"无法打开热词文件：{exc}")
+
     def _on_file_recording_enabled_toggled(self, enabled: bool) -> None:
         self._apply_file_recording_enabled(enabled, save=True)
 
@@ -472,6 +569,7 @@ class FloatingVoiceApp(QObject):
         self._panel.set_recording_state(True, elapsed_sec=0.0, level=0.0)
         self._meter_timer.start()
         self._preview_timer.start()
+        self._engine.prewarm_for_recording()
 
     def stop_recording(self) -> None:
         self._meter_timer.stop()
@@ -486,7 +584,13 @@ class FloatingVoiceApp(QObject):
 
         self._panel.set_transcribing(True)
         gen = self._edit_gen
-        worker = TranscribeThread(self._engine, audio, is_final=True, generation=gen)
+        worker = TranscribeThread(
+            self._engine,
+            audio,
+            is_final=True,
+            generation=gen,
+            use_final_engine=True,
+        )
         worker.finished_text.connect(self._on_transcribed)
         worker.failed.connect(self._on_transcribe_failed)
         worker.finished.connect(lambda w=worker: self._cleanup_worker(w))
@@ -529,10 +633,20 @@ class FloatingVoiceApp(QObject):
         gen = self._edit_gen
 
         # Auto-commit long speech segments on natural pause to keep latency low
-        committed_chunk = self._recorder.pop_segment_if_ready()
+        committed_chunk = self._recorder.pop_segment_if_ready(
+            min_speech_sec=14.0,
+            silence_sec=1.0,
+            max_segment_sec=26.0,
+        )
         if committed_chunk is not None:
             self._preview_busy = True
-            worker = TranscribeThread(self._engine, committed_chunk, is_final=False, generation=gen)
+            worker = TranscribeThread(
+                self._engine,
+                committed_chunk,
+                is_final=False,
+                generation=gen,
+                use_final_engine=True,
+            )
             worker.finished_text.connect(self._on_segment_committed)
             worker.failed.connect(self._on_preview_failed)
             worker.finished.connect(lambda w=worker: self._cleanup_worker(w))
@@ -545,7 +659,13 @@ class FloatingVoiceApp(QObject):
             return
 
         self._preview_busy = True
-        worker = TranscribeThread(self._engine, audio, is_final=False, generation=gen)
+        worker = TranscribeThread(
+            self._engine,
+            audio,
+            is_final=False,
+            generation=gen,
+            use_final_engine=False,
+        )
         worker.finished_text.connect(self._on_transcribed)
         worker.failed.connect(self._on_preview_failed)
         worker.finished.connect(lambda w=worker: self._cleanup_worker(w))
@@ -614,6 +734,7 @@ class FloatingVoiceApp(QObject):
             self._recorder.stop()
         if self._file_recorder.is_recording:
             self._file_recorder.stop()
+        self._engine.shutdown()
         self._orb.allow_close()
         self._panel.allow_close()
         self._orb.close()

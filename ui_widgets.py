@@ -17,6 +17,7 @@ from PySide6.QtCore import (
 )
 from PySide6.QtGui import (
     QAction,
+    QActionGroup,
     QBrush,
     QColor,
     QCursor,
@@ -40,6 +41,28 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+
+from config import ASR_MODE_SENSEVOICE, ASR_MODE_WHISPER_CPU, ASR_MODE_WHISPER_GPU_LAZY
+
+
+def populate_asr_mode_menu(menu: QMenu, current_mode: str, on_select) -> None:  # noqa: ANN001
+    """Populate the 3-mode offline recognition submenu on a QMenu."""
+    mode_menu = menu.addMenu("识别模型")
+    mode_group = QActionGroup(mode_menu)
+    mode_group.setExclusive(True)
+
+    options = (
+        ("高精度 GPU 极速 (闲置自动清显存)", ASR_MODE_WHISPER_GPU_LAZY),
+        ("高精度纯 CPU (全程 0 显存)", ASR_MODE_WHISPER_CPU),
+        ("极速轻量模型 (SenseVoice · 0 显存)", ASR_MODE_SENSEVOICE),
+    )
+    for label, mode_val in options:
+        act = QAction(label, mode_menu)
+        act.setCheckable(True)
+        act.setChecked(current_mode == mode_val)
+        act.triggered.connect(lambda _checked=False, m=mode_val: on_select(m))
+        mode_group.addAction(act)
+        mode_menu.addAction(act)
 
 
 def paint_mic_glyph(painter: QPainter, center: QPointF, scale: float, color: QColor) -> None:
@@ -259,6 +282,8 @@ class FloatingOrbWidget(QWidget):
     reset_position_requested = Signal()
     file_recording_enabled_toggled = Signal(bool)
     open_recordings_folder_requested = Signal()
+    asr_mode_selected = Signal(str)
+    edit_hotwords_requested = Signal()
     quit_requested = Signal()
 
     ORB_DIAMETER = 54
@@ -280,6 +305,7 @@ class FloatingOrbWidget(QWidget):
         self._pressed = False
         self._recording = False
         self._file_recording_enabled = True
+        self._asr_mode = ASR_MODE_WHISPER_GPU_LAZY
         self._dragging = False
         self._allow_close = False
         self._press_global = QPoint()
@@ -360,6 +386,9 @@ class FloatingOrbWidget(QWidget):
     def set_file_recording_enabled(self, enabled: bool) -> None:
         self._file_recording_enabled = enabled
 
+    def set_asr_mode(self, mode: str) -> None:
+        self._asr_mode = mode
+
     def _show_context_menu(self, global_pos: QPoint) -> None:
         menu = QMenu(self)
         menu.setStyleSheet(
@@ -386,6 +415,14 @@ class FloatingOrbWidget(QWidget):
         act_open = QAction("展开语音窗", menu)
         act_open.triggered.connect(self.clicked.emit)
         menu.addAction(act_open)
+
+        populate_asr_mode_menu(menu, self._asr_mode, self.asr_mode_selected.emit)
+
+        act_hotwords = QAction("编辑常用热词 (hotwords.txt)", menu)
+        act_hotwords.triggered.connect(self.edit_hotwords_requested.emit)
+        menu.addAction(act_hotwords)
+
+        menu.addSeparator()
 
         act_rec_toggle = QAction("启用录音功能", menu)
         act_rec_toggle.setCheckable(True)
@@ -679,6 +716,8 @@ class ExpandedPanelWidget(QWidget):
     copy_requested = Signal()
     clear_requested = Signal()
     mic_selected = Signal(object)  # device_name: Optional[str]
+    asr_mode_selected = Signal(str)
+    edit_hotwords_requested = Signal()
     panel_moved = Signal(int, int)
     user_edited = Signal(str)
 
@@ -700,6 +739,7 @@ class ExpandedPanelWidget(QWidget):
         self._recording = False
         self._file_recording = False
         self._file_recording_enabled = True
+        self._asr_mode = ASR_MODE_WHISPER_GPU_LAZY
         self._model_ready = False
         self._busy = False
         self._updating_programmatically = False
@@ -996,6 +1036,9 @@ class ExpandedPanelWidget(QWidget):
         pos = self._mic_btn.mapToGlobal(QPoint(0, self._mic_btn.height() + 4))
         menu.exec(pos)
 
+    def set_asr_mode(self, mode: str) -> None:
+        self._asr_mode = mode
+
     def set_model_ready(self, ready: bool, error: Optional[str] = None) -> None:
         self._model_ready = ready
         if error:
@@ -1009,7 +1052,12 @@ class ExpandedPanelWidget(QWidget):
             self._speak_btn.setEnabled(True)
         else:
             self._set_dot_color("#F59E0B")
-            self._status_label.setText("正在加载中文语音模型…")
+            if self._asr_mode == ASR_MODE_WHISPER_GPU_LAZY:
+                self._status_label.setText("正在准备语音引擎…")
+            elif self._asr_mode == ASR_MODE_WHISPER_CPU:
+                self._status_label.setText("正在加载高精度离线模型…")
+            else:
+                self._status_label.setText("正在加载轻量语音模型…")
             self._speak_btn.setEnabled(False)
 
     def set_recording_state(self, recording: bool, elapsed_sec: float = 0.0, level: float = 0.0) -> None:
@@ -1040,7 +1088,12 @@ class ExpandedPanelWidget(QWidget):
         self._busy = busy
         if busy:
             self._set_dot_color("#F59E0B")
-            self._status_label.setText("正在整理文字…")
+            if self._asr_mode == ASR_MODE_WHISPER_GPU_LAZY:
+                self._status_label.setText("GPU 高精度识别中…")
+            elif self._asr_mode == ASR_MODE_WHISPER_CPU:
+                self._status_label.setText("高精度离线识别中（约需几秒）…")
+            else:
+                self._status_label.setText("正在整理文字…")
             self._speak_btn.setIcon(QIcon())
             self._speak_btn.setText("识别中…")
             self._speak_btn.setEnabled(False)
@@ -1154,6 +1207,14 @@ class ExpandedPanelWidget(QWidget):
             }
             """
         )
+        populate_asr_mode_menu(menu, self._asr_mode, self.asr_mode_selected.emit)
+
+        act_hotwords = QAction("编辑常用热词 (hotwords.txt)", menu)
+        act_hotwords.triggered.connect(self.edit_hotwords_requested.emit)
+        menu.addAction(act_hotwords)
+
+        menu.addSeparator()
+
         act_toggle = QAction("启用录音功能", menu)
         act_toggle.setCheckable(True)
         act_toggle.setChecked(self._file_recording_enabled)
